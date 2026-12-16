@@ -6,9 +6,9 @@ from einops import rearrange, repeat
 from timm.models.layers import DropPath, to_2tuple, trunc_normal_
 import timm
 
-from geoseg.modules.GK import GaussianSkipConnect
-from geoseg.modules.LIU import LIUBlock
-from geoseg.modules.PDF import PyramidDynamicFilter
+from geoseg.modules.GSF import GSF
+from geoseg.modules.LIU import LIU
+from geoseg.modules.PDF import PDF
 from geoseg.modules.moe import MoEBlock
 
 class ConvBNReLU(nn.Sequential):
@@ -125,18 +125,18 @@ class GlobalLocalAttention(nn.Module):
 
         if self.relative_pos_embedding:
             self.relative_position_bias_table = nn.Parameter(
-                torch.zeros((2 * window_size - 1) * (2 * window_size - 1), num_heads))  # 2*Wh-1 * 2*Ww-1, nH
+                torch.zeros((2 * window_size - 1) * (2 * window_size - 1), num_heads))
 
             coords_h = torch.arange(self.ws)
             coords_w = torch.arange(self.ws)
-            coords = torch.stack(torch.meshgrid([coords_h, coords_w]))  # 2, Wh, Ww
-            coords_flatten = torch.flatten(coords, 1)  # 2, Wh*Ww
-            relative_coords = coords_flatten[:, :, None] - coords_flatten[:, None, :]  # 2, Wh*Ww, Wh*Ww
-            relative_coords = relative_coords.permute(1, 2, 0).contiguous()  # Wh*Ww, Wh*Ww, 2
-            relative_coords[:, :, 0] += self.ws - 1  # shift to start from 0
+            coords = torch.stack(torch.meshgrid([coords_h, coords_w]))
+            coords_flatten = torch.flatten(coords, 1)
+            relative_coords = coords_flatten[:, :, None] - coords_flatten[:, None, :]
+            relative_coords = relative_coords.permute(1, 2, 0).contiguous()
+            relative_coords[:, :, 0] += self.ws - 1
             relative_coords[:, :, 1] += self.ws - 1
             relative_coords[:, :, 0] *= 2 * self.ws - 1
-            relative_position_index = relative_coords.sum(-1)  # Wh*Ww, Wh*Ww
+            relative_position_index = relative_coords.sum(-1)
             self.register_buffer("relative_position_index", relative_position_index)
 
             trunc_normal_(self.relative_position_bias_table, std=.02)
@@ -193,14 +193,12 @@ class GlobalLocalAttention(nn.Module):
         return out
 
 
-class Block(nn.Module):
+class PDFBlock(nn.Module):
     def __init__(self, dim=256, num_heads=16,  mlp_ratio=4., qkv_bias=False, drop=0., attn_drop=0.,
                  drop_path=0., act_layer=nn.ReLU6, norm_layer=nn.BatchNorm2d, window_size=8):
         super().__init__()
         self.norm1 = norm_layer(dim)
-        #self.attn = GlobalLocalAttention(dim, num_heads=num_heads, qkv_bias=qkv_bias, window_size=window_size)
-        
-        self.pdf = PyramidDynamicFilter(dim)
+        self.pdf = PDF(dim)
 
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         mlp_hidden_dim = int(dim * mlp_ratio)
@@ -208,35 +206,25 @@ class Block(nn.Module):
         self.norm2 = norm_layer(dim)
 
     def forward(self, x):
-        # x = x + self.drop_path(self.norm1(x))
         x = x + self.drop_path(self.pdf(self.norm1(x)))
-        # x = x + self.drop_path(self.attn(self.norm1(x)))
         x = x + self.drop_path(self.mlp(self.norm2(x)))
 
         return x
 
 
-class WF(nn.Module):
+class LIUGSFBlock(nn.Module):
     def __init__(self, in_channels=128, decode_channels=128, eps=1e-8):
-        super(WF, self).__init__()
+        super(LIUGSFBlock, self).__init__()
         self.pre_conv = Conv(in_channels, decode_channels, kernel_size=1)
         self.weights = nn.Parameter(torch.ones(2, dtype=torch.float32), requires_grad=True)
         self.eps = eps
         self.post_conv = ConvBNReLU(decode_channels, decode_channels, kernel_size=3)
-        self.gk = GaussianSkipConnect(in_channels, decode_channels, decode_channels)
-        self.liu = LIUBlock(in_channels=decode_channels, scale_factor=2)
+        self.gsf = GSF(in_channels, decode_channels, decode_channels)
+        self.liu = LIU(in_channels=decode_channels, scale_factor=2)
 
     def forward(self, x, res):
-        # x = F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False)
         x = self.liu(x)
-
-        x = self.gk(res, x)
-
-        # res = self.pre_conv(res)
-        # weights = nn.ReLU()(self.weights)
-        # fuse_weights = weights / (torch.sum(weights, dim=0) + self.eps)
-        # x = fuse_weights[0] * res + fuse_weights[1] * x
-        # x = self.post_conv(x)
+        x = self.gsf(res, x)
         return x
 
 
@@ -266,27 +254,27 @@ class Decoder(nn.Module):
         super(Decoder, self).__init__()
 
         self.pre_conv = ConvBN(encoder_channels[-1], decode_channels, kernel_size=1)
-        self.b4 = Block(dim=decode_channels, num_heads=8, window_size=window_size)
+        self.b4 = PDFBlock(dim=decode_channels, num_heads=8, window_size=window_size)
 
-        self.b3 = Block(dim=decode_channels, num_heads=8, window_size=window_size)
-        self.p3 = WF(encoder_channels[-2], decode_channels)
+        self.b3 = PDFBlock(dim=decode_channels, num_heads=8, window_size=window_size)
+        self.p3 = LIUGSFBlock(encoder_channels[-2], decode_channels)
 
-        self.b2 = Block(dim=decode_channels, num_heads=8, window_size=window_size)
-        self.p2 = WF(encoder_channels[-3], decode_channels)
+        self.b2 = PDFBlock(dim=decode_channels, num_heads=8, window_size=window_size)
+        self.p2 = LIUGSFBlock(encoder_channels[-3], decode_channels)
 
         if self.training:
             self.up4 = nn.UpsamplingBilinear2d(scale_factor=4)
             self.up3 = nn.UpsamplingBilinear2d(scale_factor=2)
             self.aux_head = AuxHead(decode_channels, num_classes)
 
-        self.p1 = WF(encoder_channels[-4], decode_channels)
+        self.p1 = LIUGSFBlock(encoder_channels[-4], decode_channels)
 
         self.segmentation_head = nn.Sequential(ConvBNReLU(decode_channels, decode_channels),
                                                nn.Dropout2d(p=dropout, inplace=True),
                                                Conv(decode_channels, num_classes, kernel_size=1))
         
         self.moe = MoEBlock(decode_channels, num_classes)
-        self.liu = LIUBlock(in_channels=num_classes, scale_factor=4)
+        self.liu = LIU(in_channels=num_classes, scale_factor=4)
         self.init_weight()
 
     def forward(self, res1, res2, res3, res4, h, w):
@@ -304,9 +292,6 @@ class Decoder(nn.Module):
             x = self.p1(x, res1)
 
             x = self.segmentation_head(x)
-            
-            # x = self.moe(x)
-            # x = F.interpolate(x, size=(h, w), mode='bilinear', align_corners=False)
             x = self.liu(x)
 
             ah = h4 + h3 + h2
@@ -324,9 +309,6 @@ class Decoder(nn.Module):
             x = self.p1(x, res1)
 
             x = self.segmentation_head(x)
-            # x = self.moe(x)
-           
-            # x = F.interpolate(x, size=(h, w), mode='bilinear', align_corners=False)
             x = self.liu(x)
 
             return x
@@ -339,11 +321,11 @@ class Decoder(nn.Module):
                     nn.init.constant_(m.bias, 0)
 
 
-class SASSIM(nn.Module):
+class MRANet(nn.Module):
     def __init__(self,
                  decode_channels=64,
                  dropout=0.1,
-                 backbone_name='resnet18.fb_swsl_ig1b_ft_in1k',#'resnet18.fb_swsl_ig1b_ft_in1k',#'swsl_resnet18',
+                 backbone_name='resnet18.fb_swsl_ig1b_ft_in1k',
                  pretrained=True,
                  window_size=8,
                  num_classes=6

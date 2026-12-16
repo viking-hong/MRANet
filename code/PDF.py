@@ -4,9 +4,6 @@ from timm.layers.helpers import to_2tuple
  
  
 class StarReLU(nn.Module):
-    """
-    StarReLU: s * relu(x) ** 2 + b
-    """
     def __init__(self, scale_value=1.0, bias_value=0.0,
                  scale_learnable=True, bias_learnable=True,
                  mode=None, inplace=False):
@@ -58,7 +55,7 @@ def resize_complex_weight(origin_weight, new_h, new_w):
     return new_weight
  
  
-class PyramidDynamicFilter(nn.Module):
+class PDF(nn.Module):
     def __init__(self, dim, expansion_ratio=2, reweight_expansion_ratio=.25,
                  act1_layer=StarReLU, act2_layer=nn.Identity,
                  bias=False, num_filters=4, size=14, weight_resize=True,
@@ -105,7 +102,7 @@ class PyramidDynamicFilter(nn.Module):
  
         if self.weight_resize:
             cw = resize_complex_weight(complex_weights, H_f, W_f)
-            cw = torch.view_as_complex(cw.contiguous())   # [H_f, W_f, num_filters]
+            cw = torch.view_as_complex(cw.contiguous())
         else:
             cw = torch.view_as_complex(complex_weights)
  
@@ -113,9 +110,8 @@ class PyramidDynamicFilter(nn.Module):
         weight = weight.view(-1, H_f, W_f, self.med_channels)
         return x_fft * weight
  
-    # ------------------------------------------------------------------
     def forward(self, x):
-        x = x.permute(0, 2, 3, 1)          # [B, H, W, C]
+        x = x.permute(0, 2, 3, 1)
         B, H, W, _ = x.shape
  
         routeing_all = (
@@ -131,7 +127,7 @@ class PyramidDynamicFilter(nn.Module):
  
         x_fft = torch.fft.rfft2(x, dim=(1, 2), norm='ortho')
  
-        scale_weights = self.scale_fusion.softmax(dim=0)  # 归一化，[num_scales]
+        scale_weights = self.scale_fusion.softmax(dim=0)
  
         fused = torch.zeros_like(x_fft)
         for i, cw_param in enumerate(self.complex_weights_list):
@@ -143,4 +139,4 @@ class PyramidDynamicFilter(nn.Module):
  
         x = self.act2(x)
         x = self.pwconv2(x)
-        return x.permute(0, 3, 1, 2)       # [B, C, H, W]
+        return x.permute(0, 3, 1, 2)

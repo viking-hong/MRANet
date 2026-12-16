@@ -1,0 +1,1 @@
+image/*_Sentinel-2_10m.jpg filter=lfs diff=lfs merge=lfs -text
